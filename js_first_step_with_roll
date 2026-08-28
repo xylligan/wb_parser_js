@@ -1,0 +1,1364 @@
+(async () => {
+    "use strict";
+
+    const config = {
+        db_name: "wildberries_catalog_parser",
+        db_version: 1,
+        product_store: "products",
+
+        scroll_delay_ms: 1200,
+        scroll_step: 2500,
+
+        no_new_limit: 8,
+
+        log_every: 25
+    };
+
+
+    const state = {
+        started_at: new Date(),
+
+        products_found: 0,
+        products_saved: 0,
+        products_skipped: 0,
+
+        scrolls: 0,
+        errors: 0,
+
+        stopped: false
+    };
+
+
+    window.wb_parser = {
+        state,
+
+        stop() {
+            state.stopped = true;
+
+            console.warn(
+                "WB: остановка запрошена"
+            );
+        }
+    };
+
+
+    function sleep(ms) {
+        return new Promise(
+            resolve => setTimeout(resolve, ms)
+        );
+    }
+
+
+    function timestamp() {
+        const d = new Date();
+
+        const pad = value =>
+            String(value).padStart(2, "0");
+
+        return (
+            d.getFullYear() +
+            pad(d.getMonth() + 1) +
+            pad(d.getDate()) +
+            "_" +
+            pad(d.getHours()) +
+            pad(d.getMinutes()) +
+            pad(d.getSeconds())
+        );
+    }
+
+
+    function text(node) {
+        if (!node) {
+            return null;
+        }
+
+        const value =
+            node.textContent
+                ?.replace(/\s+/g, " ")
+                .trim();
+
+        return value || null;
+    }
+
+
+    function clean_url(value) {
+        if (!value) {
+            return null;
+        }
+
+        try {
+            const url =
+                new URL(
+                    value,
+                    location.origin
+                );
+
+            /*
+             * Для товара нам нужен только nmId.
+             * Рекламные и tracking-параметры отбрасываем.
+             */
+            const match =
+                url.pathname.match(
+                    /^\/catalog\/(\d+)\/detail\.aspx/
+                );
+
+            if (match) {
+                return (
+                    location.origin +
+                    "/catalog/" +
+                    match[1] +
+                    "/detail.aspx"
+                );
+            }
+
+            url.hash = "";
+
+            return url.href;
+
+        } catch (_) {
+            return value;
+        }
+    }
+
+
+    function normalize_number(value) {
+        if (!value) {
+            return null;
+        }
+
+        const normalized =
+            String(value)
+                .replace(/\u00a0/g, " ")
+                .replace(/[^\d.,-]/g, "")
+                .replace(",", ".");
+
+        const number =
+            Number(normalized);
+
+        return Number.isFinite(number)
+            ? number
+            : null;
+    }
+
+
+    function find_first(
+        root,
+        selectors
+    ) {
+        for (
+            const selector of selectors
+        ) {
+            const node =
+                root.querySelector(
+                    selector
+                );
+
+            if (node) {
+                return node;
+            }
+        }
+
+        return null;
+    }
+
+
+    function find_text(
+        root,
+        selectors
+    ) {
+        return text(
+            find_first(
+                root,
+                selectors
+            )
+        );
+    }
+
+
+    function extract_nm_id(card) {
+        const direct =
+            card.getAttribute(
+                "data-nm-id"
+            );
+
+        if (direct) {
+            return direct;
+        }
+
+
+        const link =
+            card.querySelector(
+                'a[data-testid="product-card-link"]'
+            );
+
+
+        const href =
+            link?.getAttribute(
+                "href"
+            );
+
+
+        if (!href) {
+            return null;
+        }
+
+
+        const match =
+            href.match(
+                /\/catalog\/(\d+)\/detail\.aspx/
+            );
+
+
+        return match
+            ? match[1]
+            : null;
+    }
+
+
+    function extract_link(card) {
+        const link =
+            card.querySelector(
+                'a[data-testid="product-card-link"]'
+            ) ||
+            card.querySelector(
+                "a.product-card__link"
+            );
+
+
+        return clean_url(
+            link?.href ||
+            link?.getAttribute("href")
+        );
+    }
+
+
+    function extract_aria_title(card) {
+        const link =
+            card.querySelector(
+                'a[data-testid="product-card-link"]'
+            );
+
+
+        return (
+            link?.getAttribute(
+                "aria-label"
+            ) ||
+            null
+        );
+    }
+
+
+    function extract_images(card) {
+        const result =
+            new Set();
+
+
+        for (
+            const img of
+            card.querySelectorAll(
+                "img"
+            )
+        ) {
+            const values = [
+                img.src,
+                img.getAttribute("src"),
+                img.getAttribute("data-src"),
+                img.getAttribute("data-original"),
+                img.getAttribute("data-srcset")
+            ];
+
+
+            for (
+                const value of values
+            ) {
+                if (!value) {
+                    continue;
+                }
+
+
+                if (
+                    value.startsWith(
+                        "data:"
+                    )
+                ) {
+                    continue;
+                }
+
+
+                try {
+                    result.add(
+                        new URL(
+                            value,
+                            location.origin
+                        ).href
+                    );
+
+                } catch (_) {
+                }
+            }
+        }
+
+
+        return [
+            ...result
+        ];
+    }
+
+
+    function extract_rating(card) {
+        const value =
+            find_text(
+                card,
+                [
+                    '[data-testid="catalogCardRating"]',
+                    ".product-card__rating"
+                ]
+            );
+
+
+        if (!value) {
+            return null;
+        }
+
+
+        return normalize_number(
+            value
+        );
+    }
+
+
+    function extract_rating_count(card) {
+        const value =
+            find_text(
+                card,
+                [
+                    '[data-testid="catalogCardCommentCount"]'
+                ]
+            );
+
+
+        if (!value) {
+            return null;
+        }
+
+
+        const digits =
+            value.replace(
+                /\D/g,
+                ""
+            );
+
+
+        return digits
+            ? Number(digits)
+            : null;
+    }
+
+
+    function extract_price_text(card) {
+        return find_text(
+            card,
+            [
+                '[data-testid="price-current"]',
+                ".price__lower-price",
+                ".product-card__price",
+                ".price"
+            ]
+        );
+    }
+
+
+    function extract_old_price_text(card) {
+        return find_text(
+            card,
+            [
+                '[data-testid="price-old"]',
+                ".price__old",
+                ".product-card__price-old"
+            ]
+        );
+    }
+
+
+    function extract_brand(card) {
+        return find_text(
+            card,
+            [
+                '[data-testid="product-card-brand"]',
+                ".product-card__brand",
+                ".brand-name"
+            ]
+        );
+    }
+
+
+    function extract_name(card) {
+        const value =
+            find_text(
+                card,
+                [
+                    '[data-testid="product-card-name"]',
+                    ".product-card__name",
+                    ".goods-name"
+                ]
+            );
+
+
+        if (value) {
+            return value;
+        }
+
+
+        return extract_aria_title(
+            card
+        );
+    }
+
+
+    function build_record(card) {
+        const nm_id =
+            extract_nm_id(
+                card
+            );
+
+
+        const url =
+            extract_link(
+                card
+            );
+
+
+        const aria_label =
+            extract_aria_title(
+                card
+            );
+
+
+        const price_text =
+            extract_price_text(
+                card
+            );
+
+
+        const old_price_text =
+            extract_old_price_text(
+                card
+            );
+
+
+        return {
+            /*
+             * Общая структура максимально близка
+             * к Lamoda CSV.
+             */
+
+            url,
+
+            article:
+                nm_id,
+
+            nm_id,
+
+            title:
+                extract_name(
+                    card
+                ),
+
+            brand_id:
+                null,
+
+            brand:
+                extract_brand(
+                    card
+                ),
+
+            category_id:
+                null,
+
+            category:
+                document.title ||
+                null,
+
+            category_type:
+                null,
+
+            gender:
+                null,
+
+            collection:
+                null,
+
+            description:
+                null,
+
+            sku_supplier:
+                null,
+
+            average_rating:
+                extract_rating(
+                    card
+                ),
+
+            rating_count:
+                extract_rating_count(
+                    card
+                ),
+
+            price:
+                normalize_number(
+                    price_text
+                ),
+
+            price_text,
+
+            old_price:
+                normalize_number(
+                    old_price_text
+                ),
+
+            old_price_text,
+
+            attributes:
+                {},
+
+            breadcrumbs:
+                [],
+
+            sizes:
+                [],
+
+            images:
+                extract_images(
+                    card
+                ),
+
+            catalog_links:
+                null,
+
+            counters: {
+                rating_count:
+                    extract_rating_count(
+                        card
+                    )
+            },
+
+            discovered_from:
+                location.href,
+
+            aria_label,
+
+            parsed_at:
+                new Date()
+                    .toISOString(),
+
+            raw_card: {
+                nm_id,
+
+                aria_label,
+
+                analytics_code:
+                    card.getAttribute(
+                        "data-analitics-code"
+                    ),
+
+                target_url:
+                    card.getAttribute(
+                        "data-target-url"
+                    ),
+
+                class_name:
+                    card.className
+            }
+        };
+    }
+
+
+    function open_db() {
+        return new Promise(
+            (
+                resolve,
+                reject
+            ) => {
+
+                const request =
+                    indexedDB.open(
+                        config.db_name,
+                        config.db_version
+                    );
+
+
+                request.onerror =
+                    () => reject(
+                        request.error
+                    );
+
+
+                request.onupgradeneeded =
+                    event => {
+
+                        const db =
+                            event.target.result;
+
+
+                        if (
+                            !db.objectStoreNames
+                                .contains(
+                                    config.product_store
+                                )
+                        ) {
+                            db.createObjectStore(
+                                config.product_store,
+                                {
+                                    keyPath:
+                                        "article"
+                                }
+                            );
+                        }
+                    };
+
+
+                request.onsuccess =
+                    () => resolve(
+                        request.result
+                    );
+            }
+        );
+    }
+
+
+    const db =
+        await open_db();
+
+
+    function db_get(key) {
+        return new Promise(
+            (
+                resolve,
+                reject
+            ) => {
+
+                const transaction =
+                    db.transaction(
+                        config.product_store,
+                        "readonly"
+                    );
+
+
+                const store =
+                    transaction.objectStore(
+                        config.product_store
+                    );
+
+
+                const request =
+                    store.get(
+                        key
+                    );
+
+
+                request.onsuccess =
+                    () => resolve(
+                        request.result
+                    );
+
+
+                request.onerror =
+                    () => reject(
+                        request.error
+                    );
+            }
+        );
+    }
+
+
+    function db_put(value) {
+        return new Promise(
+            (
+                resolve,
+                reject
+            ) => {
+
+                const transaction =
+                    db.transaction(
+                        config.product_store,
+                        "readwrite"
+                    );
+
+
+                const store =
+                    transaction.objectStore(
+                        config.product_store
+                    );
+
+
+                const request =
+                    store.put(
+                        value
+                    );
+
+
+                request.onsuccess =
+                    () => resolve();
+
+
+                request.onerror =
+                    () => reject(
+                        request.error
+                    );
+            }
+        );
+    }
+
+
+    function db_get_all() {
+        return new Promise(
+            (
+                resolve,
+                reject
+            ) => {
+
+                const transaction =
+                    db.transaction(
+                        config.product_store,
+                        "readonly"
+                    );
+
+
+                const store =
+                    transaction.objectStore(
+                        config.product_store
+                    );
+
+
+                const request =
+                    store.getAll();
+
+
+                request.onsuccess =
+                    () => resolve(
+                        request.result
+                    );
+
+
+                request.onerror =
+                    () => reject(
+                        request.error
+                    );
+            }
+        );
+    }
+
+
+    async function collect_visible_cards() {
+        const cards =
+            document.querySelectorAll(
+                "article[data-nm-id]"
+            );
+
+
+        let added =
+            0;
+
+
+        for (
+            const card of cards
+        ) {
+            if (
+                state.stopped
+            ) {
+                break;
+            }
+
+
+            try {
+                const record =
+                    build_record(
+                        card
+                    );
+
+
+                if (
+                    !record.article
+                ) {
+                    continue;
+                }
+
+
+                state.products_found++;
+
+
+                const existing =
+                    await db_get(
+                        record.article
+                    );
+
+
+                if (existing) {
+                    /*
+                     * Карточка могла догрузить картинку,
+                     * цену и т.д. Поэтому обновляем запись,
+                     * но считаем её уже существовавшей.
+                     */
+                    await db_put({
+                        ...existing,
+                        ...record,
+
+                        images: [
+                            ...new Set([
+                                ...(existing.images || []),
+                                ...(record.images || [])
+                            ])
+                        ]
+                    });
+
+
+                    state.products_skipped++;
+
+                    continue;
+                }
+
+
+                await db_put(
+                    record
+                );
+
+
+                state.products_saved++;
+
+                added++;
+
+
+                if (
+                    state.products_saved %
+                    config.log_every ===
+                    0
+                ) {
+                    console.log(
+                        "WB:",
+                        `сохранено ${state.products_saved}`,
+                        `уже было ${state.products_skipped}`,
+                        `ошибок ${state.errors}`
+                    );
+                }
+
+            } catch (error) {
+
+                state.errors++;
+
+                console.error(
+                    "WB card error:",
+                    error
+                );
+            }
+        }
+
+
+        return added;
+    }
+
+
+    async function scroll_catalog() {
+        console.log(
+            "WB: начинаем обход текущей страницы"
+        );
+
+
+        let no_new_count =
+            0;
+
+
+        let previous_total =
+            0;
+
+
+        /*
+         * Сначала сохраняем уже отображённые карточки.
+         */
+        await collect_visible_cards();
+
+
+        while (
+            !state.stopped
+        ) {
+            state.scrolls++;
+
+
+            window.scrollBy({
+                top:
+                    config.scroll_step,
+
+                behavior:
+                    "smooth"
+            });
+
+
+            await sleep(
+                config.scroll_delay_ms
+            );
+
+
+            await collect_visible_cards();
+
+
+            const products =
+                await db_get_all();
+
+
+            const current_total =
+                products.length;
+
+
+            console.log(
+                "WB:",
+                `scroll=${state.scrolls}`,
+                `products=${current_total}`
+            );
+
+
+            if (
+                current_total ===
+                previous_total
+            ) {
+                no_new_count++;
+
+            } else {
+
+                no_new_count =
+                    0;
+
+
+                previous_total =
+                    current_total;
+            }
+
+
+            /*
+             * WB использует динамическую подгрузку.
+             * Несколько прокруток подряд без новых
+             * карточек считаем концом текущей ленты.
+             */
+            if (
+                no_new_count >=
+                config.no_new_limit
+            ) {
+                console.log(
+                    "WB: новых товаров больше нет"
+                );
+
+                break;
+            }
+
+
+            /*
+             * Если достигли текущего низа,
+             * дополнительно прокручиваем в самый низ,
+             * чтобы инициировать следующую подгрузку.
+             */
+            const bottom =
+                window.scrollY +
+                window.innerHeight;
+
+
+            const height =
+                document.documentElement
+                    .scrollHeight;
+
+
+            if (
+                bottom >=
+                height - 1000
+            ) {
+                window.scrollTo({
+                    top:
+                        height,
+
+                    behavior:
+                        "smooth"
+                });
+
+
+                await sleep(
+                    config.scroll_delay_ms
+                );
+            }
+        }
+    }
+
+
+    function json_stringify_csv(value) {
+        if (
+            value === null ||
+            value === undefined
+        ) {
+            return "";
+        }
+
+
+        if (
+            typeof value ===
+            "object"
+        ) {
+            return JSON.stringify(
+                value
+            );
+        }
+
+
+        return String(
+            value
+        );
+    }
+
+
+    function csv_escape(value) {
+        const value_text =
+            json_stringify_csv(
+                value
+            );
+
+
+        return (
+            '"' +
+            value_text.replaceAll(
+                '"',
+                '""'
+            ) +
+            '"'
+        );
+    }
+
+
+    function records_to_csv(records) {
+        /*
+         * Основные колонки сохранены максимально
+         * близко к Lamoda-экспорту.
+         */
+        const columns = [
+            "url",
+            "article",
+            "nm_id",
+            "title",
+
+            "brand_id",
+            "brand",
+
+            "category_id",
+            "category",
+            "category_type",
+
+            "gender",
+            "collection",
+
+            "description",
+
+            "sku_supplier",
+
+            "average_rating",
+            "rating_count",
+
+            "price",
+            "price_text",
+
+            "old_price",
+            "old_price_text",
+
+            "attributes",
+            "breadcrumbs",
+            "sizes",
+            "images",
+
+            "catalog_links",
+            "counters",
+
+            "discovered_from",
+            "parsed_at"
+        ];
+
+
+        const lines = [
+            columns.join(";")
+        ];
+
+
+        for (
+            const record of records
+        ) {
+            lines.push(
+                columns
+                    .map(
+                        column =>
+                            csv_escape(
+                                record[column]
+                            )
+                    )
+                    .join(";")
+            );
+        }
+
+
+        return (
+            "\uFEFF" +
+            lines.join(
+                "\r\n"
+            )
+        );
+    }
+
+
+    function download_blob(
+        filename,
+        content,
+        mime
+    ) {
+        const blob =
+            new Blob(
+                [content],
+                {
+                    type:
+                        mime
+                }
+            );
+
+
+        const object_url =
+            URL.createObjectURL(
+                blob
+            );
+
+
+        const link =
+            document.createElement(
+                "a"
+            );
+
+
+        link.href =
+            object_url;
+
+
+        link.download =
+            filename;
+
+
+        link.style.display =
+            "none";
+
+
+        document.body.appendChild(
+            link
+        );
+
+
+        link.click();
+
+
+        link.remove();
+
+
+        setTimeout(
+            () => {
+                URL.revokeObjectURL(
+                    object_url
+                );
+            },
+            10000
+        );
+    }
+
+
+    async function export_catalog() {
+        console.log(
+            "WB: подготовка файлов..."
+        );
+
+
+        const products =
+            await db_get_all();
+
+
+        products.sort(
+            (a, b) =>
+                Number(a.article) -
+                Number(b.article)
+        );
+
+
+        const suffix =
+            timestamp();
+
+
+        const document_json = {
+            source:
+                location.origin,
+
+            source_page:
+                location.href,
+
+            exported_at:
+                new Date()
+                    .toISOString(),
+
+            statistics: {
+                products:
+                    products.length,
+
+                products_saved:
+                    state.products_saved,
+
+                products_skipped:
+                    state.products_skipped,
+
+                scrolls:
+                    state.scrolls,
+
+                errors:
+                    state.errors
+            },
+
+            products
+        };
+
+
+        download_blob(
+            `wildberries_catalog_${suffix}.json`,
+
+            JSON.stringify(
+                document_json,
+                null,
+                2
+            ),
+
+            "application/json;charset=utf-8"
+        );
+
+
+        await sleep(
+            1000
+        );
+
+
+        download_blob(
+            `wildberries_catalog_${suffix}.csv`,
+
+            records_to_csv(
+                products
+            ),
+
+            "text/csv;charset=utf-8"
+        );
+
+
+        console.log(
+            `WB: экспортировано ${products.length} товаров`
+        );
+    }
+
+
+    try {
+        console.log(
+            "========================================"
+        );
+
+        console.log(
+            "WILDBERRIES CATALOG PARSER START"
+        );
+
+        console.log(
+            "Страница:",
+            location.href
+        );
+
+        console.log(
+            "Для остановки:",
+            "wb_parser.stop()"
+        );
+
+        console.log(
+            "========================================"
+        );
+
+
+        await scroll_catalog();
+
+
+        await collect_visible_cards();
+
+
+        await export_catalog();
+
+
+        const products =
+            await db_get_all();
+
+
+        const elapsed =
+            Math.round(
+                (
+                    Date.now() -
+                    state.started_at.getTime()
+                ) /
+                1000
+            );
+
+
+        console.log(
+            "========================================"
+        );
+
+        console.log(
+            "WILDBERRIES CATALOG PARSER FINISHED"
+        );
+
+        console.log(
+            `Товаров: ${products.length}`
+        );
+
+        console.log(
+            `Новых сохранено: ${state.products_saved}`
+        );
+
+        console.log(
+            `Повторных карточек: ${state.products_skipped}`
+        );
+
+        console.log(
+            `Прокруток: ${state.scrolls}`
+        );
+
+        console.log(
+            `Ошибок: ${state.errors}`
+        );
+
+        console.log(
+            `Время: ${elapsed} секунд`
+        );
+
+        console.log(
+            "JSON и CSV отправлены в Downloads"
+        );
+
+        console.log(
+            "========================================"
+        );
+
+    } catch (error) {
+
+        console.error(
+            "WB FATAL ERROR:",
+            error
+        );
+
+
+        try {
+            await export_catalog();
+
+        } catch (
+            export_error
+        ) {
+            console.error(
+                "WB EXPORT ERROR:",
+                export_error
+            );
+        }
+    }
+})();
